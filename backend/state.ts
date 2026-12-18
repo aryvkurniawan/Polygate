@@ -157,16 +157,16 @@ db.exec('CREATE INDEX IF NOT EXISTS requests_session ON requests(session) WHERE 
 // The request log keeps a week. This table keeps one row per day, model and route for 400 days, so usage over months stays on the Usage page.
 // Days are UTC days. A new table is filled from the requests that are still in the log.
 db.exec('CREATE TABLE IF NOT EXISTS usage_daily (day INTEGER NOT NULL, model TEXT NOT NULL, route TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model, route));');
-if (!(db.query('SELECT 1 FROM usage_daily LIMIT 1').get())) db.exec("INSERT INTO usage_daily (day,model,route,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(model,''), COALESCE(route,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests GROUP BY time/86400000, COALESCE(model,''), COALESCE(route,'')");
 // The same daily summary per client key (Usage, grouped by key), so each client's share, the agent's own key included, stays visible past
 // the week the request log keeps. A new table is filled from the requests that are still in the log.
 db.exec('CREATE TABLE IF NOT EXISTS usage_keys_daily (day INTEGER NOT NULL, key TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, key));');
-if (!(db.query('SELECT 1 FROM usage_keys_daily LIMIT 1').get())) db.exec("INSERT INTO usage_keys_daily (day,key,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(keyId,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests GROUP BY time/86400000, COALESCE(keyId,'')");
 db.exec('CREATE TABLE IF NOT EXISTS usage_accounts_daily (day INTEGER NOT NULL, account TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, ms INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, account));');
-if (!(db.query('SELECT 1 FROM usage_accounts_daily LIMIT 1').get())) db.exec("INSERT INTO usage_accounts_daily (day,account,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(accountId,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests WHERE accountId IS NOT NULL AND accountId<>'' GROUP BY time/86400000, COALESCE(accountId,'')");
 // Daily/hourly rollup tables created before the cached column existed gain it here (default 0),
 // so old rows keep their gross totals and new rows accumulate the cached share beside them.
 for (const tbl of ['usage_daily','usage_keys_daily','usage_accounts_daily']) if(!(db.query(`PRAGMA table_info(${tbl})`).all() as {name:string}[]).some(c=>c.name==='cached'))db.exec(`ALTER TABLE ${tbl} ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;`);
+if (!(db.query('SELECT 1 FROM usage_daily LIMIT 1').get())) db.exec("INSERT INTO usage_daily (day,model,route,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(model,''), COALESCE(route,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests GROUP BY time/86400000, COALESCE(model,''), COALESCE(route,'')");
+if (!(db.query('SELECT 1 FROM usage_keys_daily LIMIT 1').get())) db.exec("INSERT INTO usage_keys_daily (day,key,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(keyId,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests GROUP BY time/86400000, COALESCE(keyId,'')");
+if (!(db.query('SELECT 1 FROM usage_accounts_daily LIMIT 1').get())) db.exec("INSERT INTO usage_accounts_daily (day,account,requests,errors,input,output,ms,cached) SELECT time/86400000, COALESCE(accountId,''), COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0) FROM requests WHERE accountId IS NOT NULL AND accountId<>'' GROUP BY time/86400000, COALESCE(accountId,'')");
 export function migrateHourly(database: Database, now = Date.now()) {
   if ((database.query('PRAGMA user_version').get() as { user_version: number }).user_version >= 1) return;
   database.transaction(() => {
@@ -186,6 +186,9 @@ export function migrateHourly(database: Database, now = Date.now()) {
     database.exec('PRAGMA user_version=1');
   }).immediate();
 }
+// Existing rollup installs (user_version >= 1) never re-enter migrateHourly, so the hourly
+// cached column is added here too, guarded on the table existing.
+if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_hourly'").get() && !(db.query('PRAGMA table_info(usage_hourly)').all() as {name:string}[]).some(c=>c.name==='cached'))db.exec('ALTER TABLE usage_hourly ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;');
 migrateHourly(db);
 // How each route did, per day: what the relay results table on the Relays page reads. outcome is ok, refused, used_up, redirected or failed. Kept 90 days.
 db.exec('CREATE TABLE IF NOT EXISTS route_outcomes (day INTEGER NOT NULL, route TEXT NOT NULL, outcome TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, route, outcome));');
