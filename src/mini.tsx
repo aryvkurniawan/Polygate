@@ -427,7 +427,7 @@ export function MiniView({
                 <span><small>Model</small><strong className="mono">{r.model}</strong></span>
                 <span><small>Route</small><strong>{r.route || 'direct'} · {r.protocol}</strong></span>
                 {r.provider && <span><small>Provider</small><strong>{r.provider}</strong></span>}
-                {((r.input || 0) > 0 || (r.output || 0) > 0) && <span><small>Tokens</small><strong className="mono">{formatTokensCompact(r.input)} in · {formatTokensCompact(r.output)} out</strong></span>}
+                {((r.input || 0) > 0 || (r.output || 0) > 0) && <span><small>Tokens</small><strong className="mono">{formatTokensCompact(r.input)} in · {formatTokensCompact(r.cached || 0)} cached · {formatTokensCompact(r.output)} out</strong></span>}
               </div>
               {r.error && <p className="mini-req-err">{r.error}</p>}
               {(r.error || r.hasDetail) && <div className="mini-req-actions">

@@ -45,9 +45,9 @@ function windowHours(since: number, until: number, live = false) {
   // Ordinarily the live bucket only contains traffic through now. Keep its rollup too unless the
   // clock moved backwards. For a historical cutoff, never assume missing detail was on either side.
   if (live && (until + 1) % hourMs !== 0 && !one('SELECT 1 n FROM requests WHERE time>? AND time<? LIMIT 1', until, (end + 1) * hourMs).n) end++;
-  return db.query(`SELECT hour h, requests n, errors, input, output, ms FROM usage_hourly WHERE hour>=? AND hour<?
-    UNION ALL SELECT time/3600000 h, COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0)
-    FROM requests WHERE (time>? AND time<?) OR (time>=? AND time<=?) GROUP BY time/3600000 ORDER BY h`).all(first, end, since, first * hourMs, end * hourMs, until) as {h: number, n: number, errors: number, input: number, output: number, ms: number}[];
+  return db.query(`SELECT hour h, requests n, errors, input, output, ms, cached FROM usage_hourly WHERE hour>=? AND hour<?
+    UNION ALL SELECT time/3600000 h, COUNT(*), SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END), COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(ms),0), COALESCE(SUM(cached),0)
+    FROM requests WHERE (time>? AND time<?) OR (time>=? AND time<=?) GROUP BY time/3600000 ORDER BY h`).all(first, end, since, first * hourMs, end * hourMs, until) as {h: number, n: number, errors: number, input: number, output: number, ms: number, cached: number}[];
 }
 // Fixed minute boundaries keep the history stable between dashboard refreshes.
 export function performanceHistory(now:number) {
@@ -99,13 +99,13 @@ export function metrics(now = Date.now(), rangeHours: 1 | 6 | 24 = 24) {
   const minute = now - 60000;
   const bucketMs = hours === 1 ? 5 * 60000 : hours === 6 ? 15 * 60000 : hourMs;
   const hourly = hours === 24
-    ? windowHours(since, now, true).map(r => ({ hour: r.h * hourMs, n: r.n, errors: r.errors, input: r.input, output: r.output, ms: r.ms }))
+    ? windowHours(since, now, true).map(r => ({ hour: r.h * hourMs, n: r.n, errors: r.errors, input: r.input, output: r.output, ms: r.ms, cached: Number(r.cached || 0) }))
     : rows(
-        `SELECT (time/${bucketMs})*${bucketMs} h, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) errors, COALESCE(SUM(input),0) input, COALESCE(SUM(output),0) output, COALESCE(SUM(ms),0) ms FROM requests WHERE time>? AND time<=? GROUP BY time/${bucketMs} ORDER BY h`,
+        `SELECT (time/${bucketMs})*${bucketMs} h, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) errors, COALESCE(SUM(input),0) input, COALESCE(SUM(output),0) output, COALESCE(SUM(ms),0) ms, COALESCE(SUM(cached),0) cached FROM requests WHERE time>? AND time<=? GROUP BY time/${bucketMs} ORDER BY h`,
         since,
         now
-      ).map(r => ({ hour: Number(r.h), n: Number(r.n), errors: Number(r.errors), input: Number(r.input), output: Number(r.output), ms: Number(r.ms) }));
-  const sum = (key: 'n' | 'errors' | 'input' | 'output' | 'ms') => hourly.reduce((s, r) => s + r[key], 0);
+      ).map(r => ({ hour: Number(r.h), n: Number(r.n), errors: Number(r.errors), input: Number(r.input), output: Number(r.output), ms: Number(r.ms), cached: Number(r.cached || 0) }));
+  const sum = (key: 'n' | 'errors' | 'input' | 'output' | 'ms' | 'cached') => hourly.reduce((s, r) => s + (r as any)[key], 0);
   const n = sum('n'), errors = sum('errors');
   const latencies = rows('SELECT ms FROM requests WHERE time>? AND time<=? AND status<400 ORDER BY ms', since, now).map(r => Number(r.ms)); const live = one('SELECT COUNT(*) n, COALESCE(SUM(input+output),0) tokens FROM requests WHERE time>? AND time<=?', minute, now);
   const speed = one('SELECT COALESCE(SUM(output),0) out, COALESCE(SUM(ms),0) ms FROM requests WHERE time>? AND time<=? AND status<400 AND output>0', since, now);
@@ -123,7 +123,7 @@ export function metrics(now = Date.now(), rangeHours: 1 | 6 | 24 = 24) {
   return {
     rangeHours: hours,
     uptimeSeconds: Math.round(process.uptime()), requests: n, successRate: n ? Math.round((n - errors) / n * 1000) / 10 : null, errors,
-    inputTokens: sum('input'), outputTokens: sum('output'), avgMs: n ? Math.round(sum('ms') / n) : 0, p50: percentile(latencies, 0.5), p95: percentile(latencies, 0.95), p99: percentile(latencies, 0.99),
+    inputTokens: sum('input'), outputTokens: sum('output'), cachedTokens: sum('cached'), avgMs: n ? Math.round(sum('ms') / n) : 0, p50: percentile(latencies, 0.5), p95: percentile(latencies, 0.95), p99: percentile(latencies, 0.99),
     rpm: Number(live.n), tpm: Number(live.tokens), tokensPerSecond: Number(speed.ms) ? Math.round(Number(speed.out) / (Number(speed.ms) / 1000) * 10) / 10 : 0,
     hourly: hourly.map(r => ({ hour: r.hour, requests: r.n, errors: r.errors, tokens: r.input + r.output, avgMs: r.n ? Math.round(r.ms / r.n) : 0 })),
     byModel: byModel.map(r => ({ model: r.model, requests: Number(r.n), errors: Number(r.errors), tokens: Number(r.tokens), avgMs: Math.round(Number(r.avg)) })),
@@ -142,7 +142,7 @@ export function prometheus() {
   const m = metrics(); const r = readiness(); const lines: string[] = [];
   const add = (name: string, help: string, type: string, samples: [string, number][]) => { lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`); for (const [labels, value] of samples) lines.push(`${name}${labels} ${value}`); };
   add('polygate_requests_24h', 'Requests in the last 24 hours.', 'gauge', [['{result="success"}', m.requests - m.errors], ['{result="error"}', m.errors]]);
-  add('polygate_tokens_24h', 'Tokens in the last 24 hours.', 'gauge', [['{type="input"}', m.inputTokens], ['{type="output"}', m.outputTokens]]);
+  add('polygate_tokens_24h', 'Tokens in the last 24 hours.', 'gauge', [['{type="input"}', m.inputTokens], ['{type="output"}', m.outputTokens], ['{type="cached"}', m.cachedTokens]]);
   add('polygate_latency_ms', 'Successful request latency over 24 hours.', 'gauge', [['{quantile="0.5"}', m.p50], ['{quantile="0.95"}', m.p95], ['{quantile="0.99"}', m.p99]]);
   add('polygate_requests_per_minute', 'Requests in the last minute.', 'gauge', [['', m.rpm]]);
   add('polygate_queue', 'Admission queue state.', 'gauge', [['{state="active"}', queue.active], ['{state="waiting"}', queue.waiting.length]]);
@@ -155,15 +155,15 @@ export function prometheus() {
 // Usage over time from the daily summary (kept 400 days, unlike the request log). Days are UTC days; every day in the range is present, with zeros when idle.
 export function usage(rawDays: number) {
   const days = [7, 30, 90, 365].includes(rawDays) ? rawDays : 30; const today = Math.floor(Date.now() / 86400000); const first = today - days + 1;
-  const base = rows('SELECT day, COALESCE(SUM(requests),0) n, COALESCE(SUM(errors),0) errors, COALESCE(SUM(input),0) input, COALESCE(SUM(output),0) output, COALESCE(SUM(ms),0) ms FROM usage_daily WHERE day>=? GROUP BY day', first);
-  const daily = Array.from({ length: days }, (_, i) => { const r = base.find(x => Number(x.day) === first + i); return { day: (first + i) * 86400000, requests: Number(r?.n || 0), errors: Number(r?.errors || 0), input: Number(r?.input || 0), output: Number(r?.output || 0) }; });
+  const base = rows('SELECT day, COALESCE(SUM(requests),0) n, COALESCE(SUM(errors),0) errors, COALESCE(SUM(input),0) input, COALESCE(SUM(output),0) output, COALESCE(SUM(ms),0) ms, COALESCE(SUM(cached),0) cached FROM usage_daily WHERE day>=? GROUP BY day', first);
+  const daily = Array.from({ length: days }, (_, i) => { const r = base.find(x => Number(x.day) === first + i); return { day: (first + i) * 86400000, requests: Number(r?.n || 0), errors: Number(r?.errors || 0), input: Number(r?.input || 0), output: Number(r?.output || 0), cached: Number((r as any)?.cached || 0) }; });
   const group = (column: 'model' | 'route' | 'key' | 'account', table = 'usage_daily', label = (name: string) => name || '-') => {
     const top = rows(`SELECT ${column} name, SUM(requests) n, SUM(errors) errors, SUM(input+output) tokens, SUM(ms) ms FROM ${table} WHERE day>=? GROUP BY ${column} ORDER BY n DESC LIMIT 10`, first);
     return top.map(t => { const per = rows(`SELECT day, SUM(requests) n FROM ${table} WHERE day>=? AND ${column}=? GROUP BY day`, first, String(t.name)); const n = Number(t.n);
       return { name: label(String(t.name)), requests: n, errors: Number(t.errors), tokens: Number(t.tokens), avgMs: n ? Math.round(Number(t.ms) / n) : 0, daily: Array.from({ length: days }, (_, i) => Number(per.find(x => Number(x.day) === first + i)?.n || 0)) }; });
   };
   const requests = daily.reduce((s, d) => s + d.requests, 0); const busiest = daily.reduce((b, d) => d.requests > b.requests ? d : b, daily[0]);
-  return { days, daily, models: group('model'), routes: group('route'), keys: group('key', 'usage_keys_daily', keyName), accounts: group('account', 'usage_accounts_daily', accountName), totals: { requests, errors: daily.reduce((s, d) => s + d.errors, 0), input: daily.reduce((s, d) => s + d.input, 0), output: daily.reduce((s, d) => s + d.output, 0), activeDays: daily.filter(d => d.requests).length, busiestDay: busiest.requests ? busiest.day : 0, busiestRequests: busiest.requests } };
+  return { days, daily, models: group('model'), routes: group('route'), keys: group('key', 'usage_keys_daily', keyName), accounts: group('account', 'usage_accounts_daily', accountName), totals: { requests, errors: daily.reduce((s, d) => s + d.errors, 0), input: daily.reduce((s, d) => s + d.input, 0), output: daily.reduce((s, d) => s + d.output, 0), cached: daily.reduce((s, d) => s + d.cached, 0), activeDays: daily.filter(d => d.requests).length, busiestDay: busiest.requests ? busiest.day : 0, busiestRequests: busiest.requests } };
 }
 // How each relay has done lately, from the per-day outcome counters (route_outcomes). A relay that has never worked while being refused, redirected or failing
 // over several days is flagged, so a region OpenCode does not accept from can be replaced by one it does.

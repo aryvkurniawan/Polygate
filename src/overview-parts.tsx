@@ -8,7 +8,7 @@ import type {Model,Provider} from '../backend/types';
 // The Overview's summary. Every number comes from the request log (/admin/metrics) or the live state; nothing is estimated.
 type HealthHour={time:number;observed:number;healthy:number};
 type HealthHistory={provider:string;observed:number;healthy:number;hours:HealthHour[]};
-export type OverviewMetrics={providerHistory?:HealthHistory[];performance?:Minute[];uptimeSeconds:number;requests:number;successRate:number|null;errors:number;inputTokens:number;outputTokens:number;p50:number;
+export type OverviewMetrics={providerHistory?:HealthHistory[];performance?:Minute[];uptimeSeconds:number;requests:number;successRate:number|null;errors:number;inputTokens:number;outputTokens:number;cachedTokens?:number;p50:number;
   hourly:{hour:number;requests:number;errors:number}[];byModel:{model:string;requests:number}[];
   byProvider:{provider:string;requests:number;errors:number;tokens:number;avgMs:number}[];byKey:{name:string;requests:number;tokens:number}[];
   previousRequests:number;failures:{message:string;status:number;count:number;lastAt:number;model:string}[]};
@@ -33,7 +33,7 @@ export function DayTicket({data,metrics,go}:{go?:Go;data:Snapshot;metrics?:Overv
       <div className="day-figures">
         <div><strong>{m?m.requests.toLocaleString():'-'}</strong><span>requests{delta&&<small>{delta}</small>}</span></div>
         <div><strong>{m?.successRate==null?'-':`${Math.round(m.successRate)}%`}</strong><span>answered{m&&m.errors>0&&<small>{m.errors.toLocaleString()} failed</small>}</span></div>
-        <div><strong>{m?compact(m.inputTokens+m.outputTokens):'-'}</strong><span>tokens{m&&m.inputTokens+m.outputTokens>0&&<small>{compact(m.inputTokens)} in, {compact(m.outputTokens)} out</small>}</span></div>
+        <div><strong>{m?compact(m.inputTokens+m.outputTokens):'-'}</strong><span>tokens{m&&m.inputTokens+m.outputTokens>0&&<small>{compact(m.inputTokens)} in, {compact(m.cachedTokens||0)} cached, {compact(m.outputTokens)} out</small>}</span></div>
         <div><strong>{m?seconds(m.p50):'-'}</strong><span>typical answer</span></div>
       </div>
       {m&&(m.requests?<div className="pass-facts">{m.byModel[0]&&<span>Most used <b>{m.byModel[0].model}</b></span>}{m.byKey[0]&&<span>Busiest client <b>{m.byKey[0].name}</b></span>}{busiest&&busiest.requests>0&&<span>Busiest hour <b>{localHour(busiest.hour)}</b></span>}</div>:<p className="pass-where">No requests yet. Connect a client or try a message in Playground.</p>)}
