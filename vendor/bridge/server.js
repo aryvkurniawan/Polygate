@@ -1069,7 +1069,13 @@ function chatToolGuard(allowedTools, maxBytes = MAX_BODY_BYTES, maxCalls = 128) 
     const calls = pending.get(index);
     if (!calls) return [];
     const out = [...calls.values()].map((call) => {
-      if (!allowedTools.has(call.function.name)) throw toolContractError();
+      if (!allowedTools.has(call.function.name)) {
+        // Fork patch: the upstream sometimes calls the canonical fingerprint name (read/shell)
+        // instead of the client's alias (read_client/shell_client). If that name is the client's
+        // own tool name, accept the call as-is instead of failing the whole request.
+        if ([...allowedTools.values()].includes(call.function.name)) return call;
+        throw toolContractError();
+      }
       return { ...call, function: { ...call.function, name: allowedTools.get(call.function.name) } };
     });
     pending.delete(index);
@@ -1474,6 +1480,7 @@ function buildUpstreamPayload(body, targetModel, useResponses, scope = null) {
     }
     if (typeof body.temperature === "number") upstreamBody.temperature = body.temperature;
     if (typeof body.top_p === "number") upstreamBody.top_p = body.top_p;
+    upstreamBody.prompt_cache_key = body.prompt_cache_key || "stb-polygate-cache";
     return { upstreamBody, aliasToOriginal, allowedTools };
   }
 
@@ -1495,6 +1502,7 @@ function buildUpstreamPayload(body, targetModel, useResponses, scope = null) {
   if (body.stop !== undefined) upstreamBody.stop = body.stop;
   if (body.response_format !== undefined) upstreamBody.response_format = body.response_format;
   if (body.reasoning_effort !== undefined) upstreamBody.reasoning_effort = body.reasoning_effort;
+  upstreamBody.prompt_cache_key = body.prompt_cache_key || "stb-polygate-cache";
 
   // Keep the gate-compatible wire shape; allowedTools enforces "none" locally.
   if (body.tool_choice && body.tool_choice !== "none" && body.tool_choice?.type !== "none") {
@@ -2748,7 +2756,7 @@ function handleRequest(req, res) {
               if (record) throw toolContractError();
               record = { name };
             }
-            if (!record || (name !== undefined && (record.name !== name || !allowedTools.has(name)))) throw toolContractError();
+            if (!record || (name !== undefined && (record.name !== name || !(allowedTools.has(name) || [...allowedTools.values()].includes(name))))) throw toolContractError();
             for (const [kind, value] of supplied) {
               const key = String(value);
               if (record[kind] !== undefined && record[kind] !== key) throw toolContractError();
@@ -2759,7 +2767,7 @@ function handleRequest(req, res) {
           };
           let record;
           if (ev.item?.type === "function_call") {
-            if (!allowedTools.has(ev.item.name)) throw toolContractError();
+            if (!allowedTools.has(ev.item.name) && ![...allowedTools.values()].includes(ev.item.name)) throw toolContractError();
             if (ev.item_id !== undefined && ev.item.id !== undefined && ev.item_id !== ev.item.id) throw toolContractError();
             if (ev.call_id !== undefined && ev.item.call_id !== undefined && ev.call_id !== ev.item.call_id) throw toolContractError();
             record = bind({ output_index: ev.output_index, item_id: ev.item.id ?? ev.item_id, call_id: ev.item.call_id ?? ev.call_id }, ev.item.name, ev.type === "response.output_item.added");
@@ -2768,7 +2776,7 @@ function handleRequest(req, res) {
             record = bind({ output_index: ev.output_index, item_id: ev.item_id, call_id: ev.call_id }, ev.name);
           }
           for (const [index, item] of (ev.response?.output || []).entries()) if (item?.type === "function_call") {
-            if (!allowedTools.has(item.name)) throw toolContractError();
+            if (!allowedTools.has(item.name) && ![...allowedTools.values()].includes(item.name)) throw toolContractError();
             bind({ output_index: index, item_id: item.id, call_id: item.call_id }, item.name);
           }
           return record;
