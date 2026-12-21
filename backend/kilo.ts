@@ -21,7 +21,8 @@ const NOT_CHAT = /content-safety|guard|moderation/i;
 export function freeCatalog(list: any[]) {
   return list.filter(x => x && x.isFree === true && typeof x.id === 'string' && !NOT_CHAT.test(x.id)).map(x => {
     const params: string[] = Array.isArray(x.supported_parameters) ? x.supported_parameters : [];
-    return { id: x.id, name: x.name || x.id, context_length: Number(x.context_length) || 0, maxOutput: Number(x.top_provider?.max_completion_tokens) || 0, reasoning: params.includes('reasoning'), tool_call: params.length ? params.includes('tools') : true };
+    const inputs = Array.isArray(x.architecture?.input_modalities) ? x.architecture.input_modalities.map(String) : undefined;
+    return { id: x.id, name: x.name || x.id, context_length: Number(x.context_length) || 0, maxOutput: Number(x.top_provider?.max_completion_tokens) || 0, reasoning: params.includes('reasoning') || params.includes('reasoning_effort'), tool_call: params.length ? params.includes('tools') : true, ...(inputs ? { modalities: { input: inputs } } : {}) };
   });
 }
 export async function kiloCatalog(p: Provider, routeId: string) {

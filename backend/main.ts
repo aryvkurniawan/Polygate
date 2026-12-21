@@ -11,7 +11,7 @@ import { admin } from './admin';
 import { GatewayError } from './queue';
 import { inference, clientKey, readJson, json, readiness } from './gateway';
 import { startAutoChecks } from './model-checks';
-import { initBridge, discover, stopBridge } from './providers';
+import { initBridge, discover, stopBridge, modelListing } from './providers';
 import { serve } from './serve';
 import { serverConfig, hostAllowed, clientIp, isHttps, loginGate, ensureAdminPassword, verifyPassword, createSession, sessionValid, sessionCookie, readSession, changePassword, resetPassword, signOutEverywhere, passwordManagedByEnv, rememberAdminToken } from './auth';
 import { startWarp, stopWarp } from './warp';
@@ -109,7 +109,7 @@ export async function startGateway(port=Number(process.env.POLYGATE_PORT||4317),
           if(action)logEvent('info',action[0],action[1]);return;
         }catch(e:any){if(action)logEvent('warn',action[0],`${action[2]} failed: ${redactError(e?.message||String(e))}`);throw e;}
       }
-      if(p==='/v1/models'&&req.method==='GET'){const k=clientKey(req);return json(res,200,{object:'list',data:[{id:'auto',object:'model',owned_by:'polygate'},...(settings.chains||[]).filter(c=>c.enabled).map(c=>({id:c.name,object:'model',owned_by:'polygate-chain'})),...[...models.values()].filter(m=>settings.providers.some(x=>x.id===m.providerId&&x.enabled)&&m.state!=='unavailable'&&modelAllowed(k,m.id)).map(m=>({id:m.id,object:'model',owned_by:m.providerId}))]});}
+      if(p==='/v1/models'&&req.method==='GET'){const k=clientKey(req);return json(res,200,{object:'list',data:[modelListing({id:'auto',providerId:'polygate',context:200000,output:32000,reasoning:true,tools:true,images:true,efforts:['low','medium','high']}),...(settings.chains||[]).filter(c=>c.enabled).map(c=>({id:c.name,object:'model',owned_by:'polygate-chain'})),...[...models.values()].filter(m=>settings.providers.some(x=>x.id===m.providerId&&x.enabled)&&m.state!=='unavailable'&&modelAllowed(k,m.id)).map(modelListing)]});}
       if(req.method==='POST'&&['/v1/chat/completions','/v1/completions','/v1/responses','/v1/messages'].includes(p))return await inference(req,res,p.endsWith('/responses')?'responses':p.endsWith('/messages')?'anthropic':p.endsWith('/completions')&&!p.includes('/chat/')?'completions':'chat');
       if(p==='/v1/messages/count_tokens'&&req.method==='POST'){clientKey(req);const b=await readJson(req);return json(res,200,{input_tokens:Math.ceil(JSON.stringify(b).length/4),estimated:true});}
       if(p==='/v1/audio/transcriptions'&&req.method==='POST'){clientKey(req);return await handleDeepaiTranscribe(req,res);}

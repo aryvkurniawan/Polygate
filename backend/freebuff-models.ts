@@ -304,6 +304,7 @@ export function freebuffCatalogEntries(
         reasoning: supportsFreebuffReasoning(wsModel),
         tool_call: false,
         modalities: { input: ['text'] },
+        efforts: allowedFreebuffEfforts(wsModel) ?? undefined,
       },
     ];
   }
@@ -315,5 +316,6 @@ export function freebuffCatalogEntries(
     reasoning: (m.efforts?.length ?? 0) > 0,
     tool_call: true,
     modalities: { input: m.multimodal ? ['text', 'image'] : ['text'] },
+    efforts: m.efforts ?? undefined,
   }));
 }

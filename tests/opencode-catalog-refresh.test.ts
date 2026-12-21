@@ -151,7 +151,7 @@ test('strict discovery parses v2.0 catalog format, modalities, recommended_api, 
           type: 'chat',
           family: 'deepseek-flash-free',
           modalities: { input: ['text', 'image/png', 'image/jpeg'], output: ['text'] },
-          capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+          capabilities: { tools: { supported: true }, reasoning: { supported: true, effort: ['low', 'high', 'max'] } },
           limit: { context: 200000, output: 32000 },
           cost: { text: { input: { price: 0 }, output: { price: 0 } } },
           api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/openai/v1', sdk: { aisdk: '@ai-sdk/openai-compatible' } } },
@@ -193,7 +193,7 @@ test('strict discovery parses v2.0 catalog format, modalities, recommended_api, 
       modelsUrl: 'https://opencode.ai/inference/openai/v1/models',
     });
     expect(identity.getModelFacts('deepseek-v4.1-flash-free')).toEqual({
-      name: 'DeepSeek V4.1 Flash 1214 Free', reasoning: true, maxOutput: 32000, context: 200000, images: true, recommendedApi: 'chat-completions',
+      name: 'DeepSeek V4.1 Flash 1214 Free', reasoning: true, maxOutput: 32000, context: 200000, images: true, efforts: ['low', 'high', 'max'], recommendedApi: 'chat-completions',
     });
     expect(identity.getModelFacts('muse-ember-1.1-free')).toEqual({
       reasoning: false, maxOutput: 270000, context: 1048576, images: false, recommendedApi: 'responses',

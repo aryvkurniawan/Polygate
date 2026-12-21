@@ -1351,6 +1351,10 @@ function parseCatalogData(json) {
         : typeof m?.reasoning === "boolean"
           ? m.reasoning
           : undefined;
+    const rawEfforts = m?.capabilities?.reasoning?.effort;
+    const efforts = Array.isArray(rawEfforts)
+      ? [...new Set(rawEfforts.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))]
+      : [];
     const maxOutput = Number(m?.limit?.output) > 0 ? Number(m.limit.output) : null;
     const context = Number(m?.limit?.context) > 0 ? Number(m.limit.context) : null;
     const images = Array.isArray(m?.modalities?.input)
@@ -1367,7 +1371,8 @@ function parseCatalogData(json) {
       maxOutput !== null ||
       context !== null ||
       images !== undefined ||
-      recommendedApi !== undefined
+      recommendedApi !== undefined ||
+      efforts.length > 0
     ) {
       modelFacts[key] = {
         ...(name !== undefined ? { name } : {}),
@@ -1375,6 +1380,7 @@ function parseCatalogData(json) {
         maxOutput,
         ...(context !== null ? { context } : {}),
         ...(images !== undefined ? { images } : {}),
+        ...(efforts.length > 0 ? { efforts } : {}),
         ...(recommendedApi !== undefined ? { recommendedApi } : {}),
       };
     }
@@ -1884,13 +1890,17 @@ function applyRecipe(update = {}, tag = null, { catalogOnly = false, toolsVersio
         f.recommendedApi === "responses" || f.recommendedApi === "chat-completions"
           ? f.recommendedApi
           : undefined;
-      if (!name && !hasReasoning && maxOutput === null && context === null && !hasImages && !recApi) continue;
+      const efforts = Array.isArray(f.efforts)
+        ? [...new Set(f.efforts.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))].slice(0, 32)
+        : [];
+      if (!name && !hasReasoning && maxOutput === null && context === null && !hasImages && !recApi && efforts.length === 0) continue;
       next[String(id).toLowerCase()] = {
         ...(name !== undefined ? { name } : {}),
         reasoning: hasReasoning ? f.reasoning : false,
         maxOutput,
         ...(context !== null ? { context } : {}),
         ...(hasImages ? { images: f.images } : {}),
+        ...(efforts.length > 0 ? { efforts } : {}),
         ...(recApi !== undefined ? { recommendedApi: recApi } : {}),
       };
     }

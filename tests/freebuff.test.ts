@@ -582,10 +582,12 @@ test('freebuffCatalogEntries uses context_length and text-only workspace modalit
   expect(wsEntries).toHaveLength(1);
   expect(wsEntries[0].context_length).toBe(128000);
   expect(wsEntries[0].modalities).toEqual({ input: ['text'] });
+  expect(wsEntries[0].efforts).toEqual(['low', 'high', 'max']);
 
   const allEntries = freebuffCatalogEntries();
   expect(allEntries.length).toBe(FREEBUFF_MODELS.length + FREEBUFF_CLI_COMPILED_EXTRAS.length);
   expect(allEntries[0].context_length).toBe(128000);
+  expect(allEntries[0].efforts).toEqual(['low', 'high', 'max']);
 });
 
 test('DeviceWorker rejects Windows reserved device names on win32 and Workspace rejects falsy event IDs', () => {
