@@ -192,24 +192,24 @@ function warpHarness(register?: (signal: AbortSignal) => Promise<any>) {
   return { warp, settings, proc, timers, notifications, counts: () => ({ killed, spawned }), probe: (ok: boolean) => { probeOk = ok; } };
 }
 
-test('all WARP exits spent for OpenCode Free rotate to fresh identities automatically, once per cooldown', async () => {
-  const h = warpHarness(); h.probe(true);
-  const tunnel = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
-  h.warp.__tunnels.set(40000, tunnel); h.warp.status.state = 'connected';
-  const target = h.warp.warpTarget('free', true);
-  h.warp.warpSpent(target, 0); expect(h.timers.length).toBe(0); // a passing check is not exhaustion
+test('a used-up WARP exit is replaced alone while the rest of the pool keeps serving, once per cooldown', async () => {
+  const h = warpHarness(); h.probe(true); h.settings.warp.pool = 2;
+  const t0 = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
+  const t1 = { ...t0, port: 40001, index: 1, egress: { ip: '8.8.4.4' }, egressIp: '8.8.4.4' };
+  h.warp.__tunnels.set(40000, t0); h.warp.__tunnels.set(40001, t1); h.warp.status.state = 'connected';
+  const target = h.warp.warpTarget('free', true); expect(target.port).toBe(40000);
+  h.warp.warpSpent(target, 0); expect(h.counts().killed).toBe(0); // a passing check is not exhaustion
   h.warp.warpSpent(target, Date.now() + 3600000);
-  expect(h.warp.warpTarget('free', true)).toBeNull();
-  expect(h.timers.map(t => t.ms)).toEqual([0]);
-  expect(h.notifications.some(n => n[0] === 'WARP exits used up')).toBe(true);
-  h.timers.shift()!.callback();
-  for (let i = 0; i < 80 && h.warp.status.busy !== false; i++) await tick();
+  for (let i = 0; i < 80 && h.warp.__tunnels.size < 2; i++) await tick();
   for (let i = 0; i < 20; i++) await tick();
-  expect(h.counts().spawned).toBe(1); expect(h.warp.status.busy).toBe(false); expect(h.warp.__tunnels.size).toBe(1);
-  expect(h.warp.warpTarget('free', true)).not.toBeNull();
-  expect(h.notifications.some(n => n[0] === 'WARP identity rotated')).toBe(true);
-  h.warp.warpSpent(h.warp.warpTarget('free', true), Date.now() + 3600000);
-  expect(h.timers.length).toBe(0); // inside the cooldown: no second registration storm
+  expect(h.counts().killed).toBe(1); expect(h.counts().spawned).toBe(1);
+  expect(h.warp.__tunnels.size).toBe(2); expect(h.warp.__tunnels.get(40001)).toBe(t1);
+  expect(h.notifications.some(n => n[0] === 'WARP exit used up')).toBe(true);
+  // Spending the fresh identity again inside the gap must not register another one.
+  const fresh = [h.warp.warpTarget('free'), h.warp.warpTarget('free')].find(t => t?.port === 40000)!;
+  h.warp.warpSpent(fresh, Date.now() + 3600000);
+  for (let i = 0; i < 20; i++) await tick();
+  expect(h.counts().killed).toBe(1); expect(h.counts().spawned).toBe(1);
   await h.warp.stopWarp();
 });
 

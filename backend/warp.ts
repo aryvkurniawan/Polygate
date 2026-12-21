@@ -282,14 +282,17 @@ async function embeddedConnect(fresh = false) {
   }
   if (!tunnels.size) throw new GatewayError('No WARP tunnel could be started.', 502, 'warp_error');
 }
-async function stopTunnels() { epoch++; lifecycle.abort(); lifecycle = new AbortController(); const live = [...tunnels.values()]; tunnels.clear(); for (const t of live) stopProcess(t.proc); await Bun.sleep(150); }
+async function stopTunnels() { replaceQueue.length = 0; epoch++; lifecycle.abort(); lifecycle = new AbortController(); const live = [...tunnels.values()]; tunnels.clear(); for (const t of live) stopProcess(t.proc); await Bun.sleep(150); }
 // --- public API ---
 export type WarpTarget = { host: string; port: number; generation: number; egress: string };
 const generations = new WeakMap<Tunnel, number>(); let generation = 0;
 const spentTunnels = new WeakMap<Tunnel, { egress: string; until: number }>();
 const pins = new Map<string, { routeId: string; target: WarpTarget }>();
-let lastAutoRotate = 0;
-const AUTO_ROTATE_GAP = 15 * 60_000;
+const replaceQueue: number[] = [];
+const replacingIndexes = new Set<number>();
+const lastReplace = new Map<number, number>();
+const REPLACE_GAP = 15 * 60_000;
+let replaceBusy = false;
 const generationOf = (t: Tunnel) => { let id = generations.get(t); if (!id) { id = ++generation; generations.set(t, id); } return id; };
 export function warpTargetActive(target: WarpTarget): boolean {
   const t = tunnels.get(target.port);
@@ -318,19 +321,69 @@ export function warpVirtualRoute(id: string): Route | undefined {
 }
 export function warpSpent(target: WarpTarget, until: number) {
   if (warpTargetActive(target)) spentTunnels.set(tunnels.get(target.port)!, { egress: target.egress, until });
-  if (until > Date.now() && tunnels.size && !warpTarget('free', true)) scheduleAutoRotate();
+  if (until > Date.now()) queueReplace(target.port);
 }
-// All exits used up at once: replace the identities instead of waiting for the reset or the timer.
-function scheduleAutoRotate() {
-  if (stopping || shuttingDown || status.busy || status.state !== 'connected' || !findWarpHelper()) return;
+// One exit used up: give that tunnel a new identity while the rest of the pool keeps serving.
+function queueReplace(port: number) {
+  if (stopping || shuttingDown || status.busy || status.state !== 'connected' || engineMode() !== 'embedded' || !findWarpHelper()) return;
+  const tunnel = tunnels.get(port); if (!tunnel) return;
+  if (replaceQueue.includes(port) || replacingIndexes.has(tunnel.index)) return;
   const now = Date.now();
-  if (now - lastAutoRotate < AUTO_ROTATE_GAP) return;
-  lastAutoRotate = now;
-  notify('WARP exits used up', 'Every WARP exit is used up; rotating to new identities automatically.', 'info', 'warp-auto-rotate', 0);
-  setTimeout(() => {
-    if (stopping || shuttingDown || status.busy || status.state !== 'connected') return;
-    void warpRotate().catch(e => console.warn('[warp] auto-rotate:', redactError(String(e.message || e))));
-  }, 0).unref?.();
+  if (now - (lastReplace.get(tunnel.index) || 0) < REPLACE_GAP) return;
+  lastReplace.set(tunnel.index, now);
+  replaceQueue.push(port);
+  notify('WARP exit used up', `Tunnel ${tunnel.index + 1} is getting a new identity automatically.`, 'info', 'warp-replace-' + tunnel.index, 0);
+  void runReplaceQueue();
+}
+async function runReplaceQueue() {
+  if (replaceBusy) return;
+  replaceBusy = true;
+  try {
+    while (replaceQueue.length) {
+      const port = replaceQueue.shift()!;
+      if (stopping || shuttingDown || engineMode() !== 'embedded') break;
+      const tunnel = tunnels.get(port); if (!tunnel) continue;
+      const scheduled = epoch;
+      replacingIndexes.add(tunnel.index);
+      try { await replaceTunnel(tunnel, scheduled); }
+      catch (e: any) {
+        if (scheduled !== epoch || stopping || shuttingDown) break;
+        const message = redactError(String(e?.message || e));
+        console.warn('[warp] replace:', message);
+        notify('WARP identity replacement failed', message, 'warning', 'warp-replace-fail-' + tunnel.index, 0);
+      }
+      finally { replacingIndexes.delete(tunnel.index); }
+    }
+  } finally {
+    replaceBusy = false;
+    if (replaceQueue.length && !stopping && !shuttingDown) void runReplaceQueue();
+  }
+}
+async function replaceTunnel(tunnel: Tunnel, scheduled: number) {
+  const { port, index } = tunnel;
+  const signal = lifecycle.signal;
+  checkLifecycle(scheduled, signal);
+  const file = identityFile(index);
+  const fresh = file + '.next';
+  rmSync(fresh, { force: true });
+  try { await registerIdentity(fresh, signal); checkLifecycle(scheduled, signal); }
+  catch (e) { rmSync(fresh, { force: true }); throw e; }
+  // The old tunnel keeps serving until the new identity is registered, then the slot switches over.
+  tunnels.delete(port);
+  stopProcess(tunnel.proc);
+  rmSync(file, { force: true });
+  writeFileSync(file, readFileSync(fresh, 'utf8'), { mode: 0o600 });
+  rmSync(fresh, { force: true });
+  try { chmodSync(file, 0o600); } catch { /* Windows has no mode bits */ }
+  const wanted = basePort() + index;
+  const nextPort = await freePort(wanted, new Set(tunnels.keys()));
+  checkLifecycle(scheduled, signal);
+  const next = await startTunnel(nextPort, index, warpConfig().endpoint, scheduled, signal);
+  try { checkLifecycle(scheduled, signal); } catch (e) { stopProcess(next.proc); throw e; }
+  tunnels.set(nextPort, next);
+  if (!status.egress) status.egress = next.egress;
+  status.checkedAt = Date.now();
+  ensureRoute();
 }
 export function warpFailure(port: number) { const t = tunnels.get(port); if (!t) return; if (++t.failures >= 3) { t.cooldownUntil = Date.now() + 30000; t.failures = 0; } }
 export function warpSuccess(port: number) { const t = tunnels.get(port); if (t) t.failures = 0; }
@@ -393,6 +446,7 @@ export async function warpStatus() {
 }
 export async function warpConnect() {
   if (status.busy) throw new GatewayError('WARP setup is already running', 409);
+  if (replaceBusy) throw new GatewayError('A WARP identity is being replaced; try again in a moment.', 409);
   status.busy = true; status.lastError = ''; stopping = false; const scheduled = epoch; const signal = lifecycle.signal;
   // Cancel in the dashboard stops the setup the way Disconnect does: every step checks the lifecycle and no tunnel is left running.
   const cancel = requestSignal(); const onCancel = () => { void stopTunnels().catch(() => {}); };
