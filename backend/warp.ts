@@ -282,25 +282,33 @@ async function embeddedConnect(fresh = false) {
   }
   if (!tunnels.size) throw new GatewayError('No WARP tunnel could be started.', 502, 'warp_error');
 }
-async function stopTunnels() { replaceQueue.length = 0; epoch++; lifecycle.abort(); lifecycle = new AbortController(); const live = [...tunnels.values()]; tunnels.clear(); for (const t of live) stopProcess(t.proc); await Bun.sleep(150); }
+async function stopTunnels() { replaceQueue.length = 0; clearReplaceRetryTimers(); lastReplace.clear(); egressSpent.clear(); epoch++; lifecycle.abort(); lifecycle = new AbortController(); const live = [...tunnels.values()]; tunnels.clear(); for (const t of live) stopProcess(t.proc); await Bun.sleep(150); }
 // --- public API ---
 export type WarpTarget = { host: string; port: number; generation: number; egress: string };
 const generations = new WeakMap<Tunnel, number>(); let generation = 0;
-const spentTunnels = new WeakMap<Tunnel, { egress: string; until: number }>();
+// Exhaustion belongs to the exit address, not one tunnel: every tunnel sharing that address is spent until the provider's retry time.
+const egressSpent = new Map<string, number>();
 const pins = new Map<string, { routeId: string; target: WarpTarget }>();
 const replaceQueue: number[] = [];
 const replacingIndexes = new Set<number>();
 const lastReplace = new Map<number, number>();
+const replaceRetry = new Map<number, { timer: ReturnType<typeof setTimeout>; at: number }>();
 const REPLACE_GAP = 15 * 60_000;
+const REPLACE_RETRY_MS = 30_000;
 let replaceBusy = false;
 const generationOf = (t: Tunnel) => { let id = generations.get(t); if (!id) { id = ++generation; generations.set(t, id); } return id; };
+const tunnelEgress = (t: Tunnel) => t.egressIp || t.egress?.ip || '';
+const spentUntil = (t: Tunnel) => { const egress = tunnelEgress(t); const until = egress ? egressSpent.get(egress) || 0 : 0; return until > Date.now() ? until : 0; };
+const clearReplaceRetry = (index: number) => { const pending = replaceRetry.get(index); if (pending) { clearTimeout(pending.timer); replaceRetry.delete(index); } };
+const clearReplaceRetryTimers = () => { for (const pending of replaceRetry.values()) clearTimeout(pending.timer); replaceRetry.clear(); };
+export function __resetWarpExhaustion() { egressSpent.clear(); clearReplaceRetryTimers(); lastReplace.clear(); replaceQueue.length = 0; replacingIndexes.clear(); }
 export function warpTargetActive(target: WarpTarget): boolean {
   const t = tunnels.get(target.port);
   return engineMode() !== 'disabled' && !!t && generationOf(t) === target.generation && (t.egressIp || t.egress?.ip || '') === target.egress;
 }
 export function warpTarget(kind?: string, peek = false, excluded: ReadonlySet<number> = new Set()): WarpTarget | null {
   if (engineMode() === 'disabled') return null;
-  const eligible = [...tunnels.values()].filter(t => { const spent = spentTunnels.get(t); return !excluded.has(t.port) && (kind !== 'free' || !spent || spent.until <= Date.now() || spent.egress !== (t.egressIp || t.egress?.ip || '')); });
+  const eligible = [...tunnels.values()].filter(t => !excluded.has(t.port) && (kind !== 'free' || !spentUntil(t)));
   const live = eligible.filter(t => t.cooldownUntil < Date.now()); const pool = live.length ? live : eligible;
   if (!pool.length) return null; const t = pool[(peek ? rr : rr++) % pool.length];
   return { host: '127.0.0.1', port: t.port, generation: generationOf(t), egress: t.egressIp || t.egress?.ip || '' };
@@ -320,20 +328,44 @@ export function warpVirtualRoute(id: string): Route | undefined {
   const route = settings.routes.find(r => r.id === pins.get(id)!.routeId)!; return { ...route, id };
 }
 export function warpSpent(target: WarpTarget, until: number) {
-  if (warpTargetActive(target)) spentTunnels.set(tunnels.get(target.port)!, { egress: target.egress, until });
-  if (until > Date.now()) queueReplace(target.port);
+  const tunnel = tunnels.get(target.port);
+  if (!tunnel || !warpTargetActive(target)) return; // a late answer from an already replaced tunnel must not touch its successor
+  const egress = target.egress || tunnelEgress(tunnel);
+  if (!egress) return;
+  if (until > Date.now()) {
+    egressSpent.set(egress, until);
+    for (const [ip, end] of egressSpent) if (end <= Date.now()) egressSpent.delete(ip);
+    for (const other of tunnels.values()) if (tunnelEgress(other) === egress) queueReplace(other.port);
+  } else {
+    egressSpent.delete(egress); clearReplaceRetry(tunnel.index);
+  }
 }
-// One exit used up: give that tunnel a new identity while the rest of the pool keeps serving.
+// One exit used up: give its tunnels new identities while the rest of the pool keeps serving, or retry when the gap is over.
 function queueReplace(port: number) {
-  if (stopping || shuttingDown || status.busy || status.state !== 'connected' || engineMode() !== 'embedded' || !findWarpHelper()) return;
+  if (stopping || shuttingDown || engineMode() !== 'embedded' || !findWarpHelper()) return;
   const tunnel = tunnels.get(port); if (!tunnel) return;
   if (replaceQueue.includes(port) || replacingIndexes.has(tunnel.index)) return;
+  if (status.busy || status.state !== 'connected') { scheduleReplace(tunnel.index, port, REPLACE_RETRY_MS); return; }
   const now = Date.now();
-  if (now - (lastReplace.get(tunnel.index) || 0) < REPLACE_GAP) return;
+  const next = (lastReplace.get(tunnel.index) || 0) + REPLACE_GAP;
+  if (now < next) { scheduleReplace(tunnel.index, port, next - now); return; }
+  clearReplaceRetry(tunnel.index);
   lastReplace.set(tunnel.index, now);
   replaceQueue.push(port);
   notify('WARP exit used up', `Tunnel ${tunnel.index + 1} is getting a new identity automatically.`, 'info', 'warp-replace-' + tunnel.index, 0);
   void runReplaceQueue();
+}
+function scheduleReplace(index: number, port: number, delayMs: number) {
+  const at = Date.now() + Math.max(1000, Math.ceil(delayMs));
+  const pending = replaceRetry.get(index); if (pending) { if (pending.at <= at) return; clearTimeout(pending.timer); }
+  const timer = setTimeout(() => {
+    replaceRetry.delete(index);
+    const tunnel = tunnels.get(port) || [...tunnels.values()].find(t => t.index === index);
+    if (!tunnel || !spentUntil(tunnel)) return;
+    queueReplace(tunnel.port);
+  }, Math.max(1000, Math.ceil(delayMs)));
+  timer.unref?.();
+  replaceRetry.set(index, { timer, at });
 }
 async function runReplaceQueue() {
   if (replaceBusy) return;
@@ -344,15 +376,20 @@ async function runReplaceQueue() {
       if (stopping || shuttingDown || engineMode() !== 'embedded') break;
       const tunnel = tunnels.get(port); if (!tunnel) continue;
       const scheduled = epoch;
+      let fresh: Tunnel | undefined;
       replacingIndexes.add(tunnel.index);
-      try { await replaceTunnel(tunnel, scheduled); }
+      try { await replaceTunnel(tunnel, scheduled); fresh = [...tunnels.values()].find(t => t.index === tunnel.index); }
       catch (e: any) {
         if (scheduled !== epoch || stopping || shuttingDown) break;
         const message = redactError(String(e?.message || e));
         console.warn('[warp] replace:', message);
         notify('WARP identity replacement failed', message, 'warning', 'warp-replace-fail-' + tunnel.index, 0);
+        // A failed replacement must not leave the slot spent forever: retry after the same per-tunnel gap.
+        fresh = tunnels.get(tunnel.port) ?? [...tunnels.values()].find(t => t.index === tunnel.index);
       }
       finally { replacingIndexes.delete(tunnel.index); }
+      // A new identity can land on an exit address that is still exhausted; keep it marked and try again after the gap.
+      if (fresh && spentUntil(fresh) > 0 && !stopping && !shuttingDown) queueReplace(fresh.port);
     }
   } finally {
     replaceBusy = false;
@@ -439,7 +476,7 @@ export async function warpStatus() {
   return {
     engine, state: status.state, connected: status.state === 'connected', busy: status.busy,
     host: '127.0.0.1', port: basePort(), helper: { path: helper, installed: !!helper, kind: 'usque' },
-    egress: status.egress || null, tunnels: [...tunnels.values()].map(t => ({ port: t.port, egressIp: t.egressIp || '', endpoint: t.endpoint, split: t.split, since: t.startedAt, cooling: t.cooldownUntil > Date.now() })),
+    egress: status.egress || null, tunnels: [...tunnels.values()].map(t => { const until = spentUntil(t); return { index: t.index, port: t.port, egressIp: t.egressIp || '', endpoint: t.endpoint, split: t.split, since: t.startedAt, cooling: t.cooldownUntil > Date.now(), spent: until > 0, spentUntil: until, replacing: replacingIndexes.has(t.index), replaceAt: replaceRetry.get(t.index)?.at || 0 }; }),
     progress: status.progress, lastError: status.lastError, config: { helperPath: w.helperPath, endpoint: w.endpoint, split: w.split }, autoStart: w.autoStart, pool: w.pool, rotateMinutes: w.rotateMinutes, platform: process.platform, canRotate: engine === 'embedded',
     install: { kind: 'usque', automatic: false, note: 'The bundled helper speaks MASQUE over HTTP/2. If this build has no helper, set its path in WARP settings or run scripts/build-warp-helper.sh.' },
   };

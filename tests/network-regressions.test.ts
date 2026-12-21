@@ -168,7 +168,7 @@ test('scheduled full pool checks send nothing while the gateway is paused', asyn
 
 function warpHarness(register?: (signal: AbortSignal) => Promise<any>) {
   const settings = { warp: { engine: 'embedded', pool: 1, split: 'off', helperPath: '/fake-helper' }, routes: [] };
-  let killed = 0; let spawned = 0; let probeOk = false;
+  let killed = 0; let spawned = 0; let probeOk = false; let probeIp = '8.8.8.8';
   const timers: { callback: () => void; ms: number }[] = [];
   const proc: any = new EventEmitter(); proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter(); proc.kill = () => { killed++; };
   const fakeNet = {
@@ -186,14 +186,14 @@ function warpHarness(register?: (signal: AbortSignal) => Promise<any>) {
     chmodSync() {}, rmSync() {}, readdirSync: () => [], readFileSync: () => register ? '{}' : JSON.stringify({ private_key: 'x', access_token: 'x', endpoint_pub_key: 'x' }),
     promisify: () => (_: any, __: any, opts: any) => register ? register(opts.signal) : Promise.resolve({}), execFile() {},
     spawn() { spawned++; return proc; }, socksBridge: async () => 'http://fake-bridge', socksConnect() {},
-    fetch: async () => probeOk ? new Response('ip=8.8.8.8\nwarp=on\n') : new Response('', { status: 502 }),
+    fetch: async () => probeOk ? new Response(`ip=${probeIp}\nwarp=on\n`) : new Response('', { status: 502 }),
     delay: async (_: number, __: any, opts: any) => { opts.signal.throwIfAborted(); }, Bun: { which: () => '', sleep: async () => {} },
   }, ['__tunnels', '__tunnelExited', 'refreshStatus', 'warpSuccess', 'warpConnect', 'warpRotate', 'setWarpSettings', 'stopWarp', 'warpStatus', 'restartTunnel', 'warpSpent', 'warpTarget', 'status']);
-  return { warp, settings, proc, timers, notifications, counts: () => ({ killed, spawned }), probe: (ok: boolean) => { probeOk = ok; } };
+  return { warp, settings, proc, timers, notifications, counts: () => ({ killed, spawned }), probe: (ok: boolean, ip = '8.8.8.8') => { probeOk = ok; probeIp = ip; } };
 }
 
 test('a used-up WARP exit is replaced alone while the rest of the pool keeps serving, once per cooldown', async () => {
-  const h = warpHarness(); h.probe(true); h.settings.warp.pool = 2;
+  const h = warpHarness(); h.probe(true, '8.8.4.2'); h.settings.warp.pool = 2;
   const t0 = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
   const t1 = { ...t0, port: 40001, index: 1, egress: { ip: '8.8.4.4' }, egressIp: '8.8.4.4' };
   h.warp.__tunnels.set(40000, t0); h.warp.__tunnels.set(40001, t1); h.warp.status.state = 'connected';
@@ -205,11 +205,54 @@ test('a used-up WARP exit is replaced alone while the rest of the pool keeps ser
   expect(h.counts().killed).toBe(1); expect(h.counts().spawned).toBe(1);
   expect(h.warp.__tunnels.size).toBe(2); expect(h.warp.__tunnels.get(40001)).toBe(t1);
   expect(h.notifications.some(n => n[0] === 'WARP exit used up')).toBe(true);
-  // Spending the fresh identity again inside the gap must not register another one.
+  // Spending the fresh identity again inside the gap must not register another one, but must not drop the retry either.
   const fresh = [h.warp.warpTarget('free'), h.warp.warpTarget('free')].find(t => t?.port === 40000)!;
   h.warp.warpSpent(fresh, Date.now() + 3600000);
   for (let i = 0; i < 20; i++) await tick();
   expect(h.counts().killed).toBe(1); expect(h.counts().spawned).toBe(1);
+  expect(h.timers.some(t => t.ms > 14 * 60000 && t.ms <= 15 * 60000)).toBe(true);
+  const status = await h.warp.warpStatus();
+  expect(status.tunnels.find((t: any) => t.index === 0)).toMatchObject({ spent: true, index: 0 });
+  expect(status.tunnels.find((t: any) => t.index === 0)!.spentUntil).toBeGreaterThan(Date.now());
+  expect(status.tunnels.find((t: any) => t.index === 0)!.replaceAt).toBeGreaterThan(Date.now());
+  await h.warp.stopWarp();
+  expect(h.timers.length).toBe(0);
+});
+
+test('an exhausted exit address spends every tunnel behind it and keeps the new identity marked when it lands there again', async () => {
+  const h = warpHarness(); h.probe(true, '8.8.8.8'); h.settings.warp.pool = 2;
+  const t0 = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
+  const t1 = { ...t0, port: 40001, index: 1 };
+  h.warp.__tunnels.set(40000, t0); h.warp.__tunnels.set(40001, t1); h.warp.status.state = 'connected';
+  const target = h.warp.warpTarget('free', true); expect(target.port).toBe(40000);
+  h.warp.warpSpent(target, Date.now() + 3600000);
+  // Both tunnels share the address, so both are skipped for OpenCode Free at once.
+  expect(h.warp.warpTarget('free', true)).toBeNull();
+  for (let i = 0; i < 200 && h.counts().spawned < 2; i++) await tick();
+  for (let i = 0; i < 50; i++) await tick();
+  expect(h.counts().killed).toBe(2); expect(h.counts().spawned).toBe(2);
+  // Both replacements landed back on the known exhausted address: they stay spent without another registration storm.
+  expect(h.warp.warpTarget('free', true)).toBeNull();
+  const status = await h.warp.warpStatus();
+  expect(status.tunnels).toHaveLength(2);
+  for (const t of status.tunnels) { expect(t.spent).toBe(true); expect(t.spentUntil).toBeGreaterThan(Date.now()); expect(t.replaceAt).toBeGreaterThan(Date.now()); }
+  expect(h.timers.filter(t => t.ms > 14 * 60000 && t.ms <= 15 * 60000)).toHaveLength(2);
+  await h.warp.stopWarp();
+});
+
+test('a late exhaustion answer from a replaced tunnel does not spend its successor', async () => {
+  const h = warpHarness(); h.probe(true, '8.8.4.2'); h.settings.warp.pool = 2;
+  const t0 = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
+  const t1 = { ...t0, port: 40001, index: 1, egress: { ip: '8.8.4.4' }, egressIp: '8.8.4.4' };
+  h.warp.__tunnels.set(40000, t0); h.warp.__tunnels.set(40001, t1); h.warp.status.state = 'connected';
+  const old = h.warp.warpTarget('free', true)!; expect(old.port).toBe(40000);
+  h.warp.warpSpent(old, Date.now() + 3600000);
+  for (let i = 0; i < 80; i++) await tick();
+  const next = h.warp.__tunnels.get(40000); expect(next).not.toBe(t0);
+  expect((await h.warp.warpStatus()).tunnels.find((t: any) => t.index === 0)).toMatchObject({ spent: false, port: 40000 });
+  h.warp.warpSpent(old, Date.now() + 3600000);
+  expect(h.counts().spawned).toBe(1);
+  expect((await h.warp.warpStatus()).tunnels.find((t: any) => t.index === 0)).toMatchObject({ spent: false, port: 40000 });
   await h.warp.stopWarp();
 });
 

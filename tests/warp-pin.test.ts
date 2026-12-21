@@ -1,7 +1,7 @@
 import { test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { settings } from '../backend/state';
 import * as socks from '../backend/socks-bridge';
-import { __tunnels, warpTarget, pinWarpTarget, releaseWarpPin, warpPinnedTarget, warpSpent } from '../backend/warp';
+import { __tunnels, __resetWarpExhaustion, warpTarget, pinWarpTarget, releaseWarpPin, warpPinnedTarget, warpSpent } from '../backend/warp';
 import { checkChat, networkFetch, routeContext, findRoute, routeForProvider, routeAfter, __setCanarySender, __setExitVerifier } from '../backend/transport';
 import { newCanaryId, takeExhaustion, takeRefused, takeInconclusive } from '../backend/exhaustion';
 import { initBridge, stopBridge, providerChat } from '../backend/providers';
@@ -14,7 +14,7 @@ const tunnel = (port: number, ip = `203.0.113.${port - 41000}`) => ({ port, inde
 const limit = () => new Response('FreeUsageLimitError', { status: 429, headers: { 'retry-after': '7200' } });
 const send = () => networkFetch('https://opencode.ai/inference/v1/chat/completions', { method: 'POST', body: '{}' }, 'warp');
 beforeEach(() => {
-  __tunnels.clear(); __tunnels.set(41001, tunnel(41001)); __tunnels.set(41002, tunnel(41002));
+  __resetWarpExhaustion(); __tunnels.clear(); __tunnels.set(41001, tunnel(41001)); __tunnels.set(41002, tunnel(41002));
   settings.routes = [{ id: 'warp', name: 'WARP', kind: 'warp', enabled: true, url: '', models: [] }];
   settings.warp = { engine: 'embedded' } as any; settings.exhaustedFailover = true;
   bridge = spyOn(socks, 'socksBridge').mockImplementation(async target => `http://127.0.0.1:${target.port}`);
@@ -22,6 +22,7 @@ beforeEach(() => {
 afterEach(() => {
   bridge.mockRestore(); globalThis.fetch = nativeFetch; Object.assign(settings, saved); __setCanarySender(); __setExitVerifier();
   __tunnels.clear(); for (const [port, t] of savedTunnels) __tunnels.set(port, t);
+  __resetWarpExhaustion();
 });
 
 test('opaque pins preserve the selected port without advancing round-robin and reject arbitrary ports', () => {
@@ -113,10 +114,12 @@ test('a disappeared tunnel makes even a positive canary inconclusive and never t
   const r = await routeContext.run({ routeId: 'warp', requestId: 'warp-gone' }, send); void r.body?.cancel();
   expect(calls).toBe(1); expect(takeExhaustion('warp-gone')).toBeUndefined(); expect(takeRefused('warp-gone')).toBe(false); expect(takeInconclusive('warp-gone')).toBe(true);
 });
-test('a new generation or changed egress does not inherit the old tunnel exhaustion', () => {
+test('a new generation on another address or a changed egress does not inherit old exhaustion, while the same address stays spent', () => {
   const target = warpTarget()!; warpSpent(target, Date.now() + 60000);
   expect(warpTarget('free', true)?.port).not.toBe(target.port);
   __tunnels.set(target.port, tunnel(target.port)); __tunnels.delete(target.port === 41001 ? 41002 : 41001);
+  expect(warpTarget('free', true)).toBeNull(); // same address, even a new tunnel object, is still the same exhausted exit
+  __tunnels.get(target.port)!.egressIp = '203.0.113.90';
   expect(warpTarget('free', true)?.port).toBe(target.port);
 });
 
