@@ -288,6 +288,8 @@ export type WarpTarget = { host: string; port: number; generation: number; egres
 const generations = new WeakMap<Tunnel, number>(); let generation = 0;
 const spentTunnels = new WeakMap<Tunnel, { egress: string; until: number }>();
 const pins = new Map<string, { routeId: string; target: WarpTarget }>();
+let lastAutoRotate = 0;
+const AUTO_ROTATE_GAP = 15 * 60_000;
 const generationOf = (t: Tunnel) => { let id = generations.get(t); if (!id) { id = ++generation; generations.set(t, id); } return id; };
 export function warpTargetActive(target: WarpTarget): boolean {
   const t = tunnels.get(target.port);
@@ -316,6 +318,19 @@ export function warpVirtualRoute(id: string): Route | undefined {
 }
 export function warpSpent(target: WarpTarget, until: number) {
   if (warpTargetActive(target)) spentTunnels.set(tunnels.get(target.port)!, { egress: target.egress, until });
+  if (until > Date.now() && tunnels.size && !warpTarget('free', true)) scheduleAutoRotate();
+}
+// All exits used up at once: replace the identities instead of waiting for the reset or the timer.
+function scheduleAutoRotate() {
+  if (stopping || shuttingDown || status.busy || status.state !== 'connected' || !findWarpHelper()) return;
+  const now = Date.now();
+  if (now - lastAutoRotate < AUTO_ROTATE_GAP) return;
+  lastAutoRotate = now;
+  notify('WARP exits used up', 'Every WARP exit is used up; rotating to new identities automatically.', 'info', 'warp-auto-rotate', 0);
+  setTimeout(() => {
+    if (stopping || shuttingDown || status.busy || status.state !== 'connected') return;
+    void warpRotate().catch(e => console.warn('[warp] auto-rotate:', redactError(String(e.message || e))));
+  }, 0).unref?.();
 }
 export function warpFailure(port: number) { const t = tunnels.get(port); if (!t) return; if (++t.failures >= 3) { t.cooldownUntil = Date.now() + 30000; t.failures = 0; } }
 export function warpSuccess(port: number) { const t = tunnels.get(port); if (t) t.failures = 0; }

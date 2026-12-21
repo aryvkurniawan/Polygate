@@ -176,8 +176,10 @@ function warpHarness(register?: (signal: AbortSignal) => Promise<any>) {
     createServer() { const server: any = new EventEmitter(); server.listen = (_: any, cb: () => void) => cb(); server.close = (cb: () => void) => cb(); return server; },
     connect() { const socket: any = new EventEmitter(); socket.destroy = () => {}; socket.setTimeout = () => {}; socket.write = () => queueMicrotask(() => socket.emit('data', Buffer.from([5, 0]))); queueMicrotask(() => socket.emit('connect')); return socket; },
   };
+  const notifications: any[] = [];
   const warp = isolated('../backend/warp.ts', {
     ...base(settings), net: fakeNet,
+    notify(...args: any[]) { notifications.push(args); },
     setTimeout(callback: () => void, ms: number) { const handle = { callback, ms, ...timer() }; timers.push(handle); return handle; },
     clearTimeout(handle: (typeof timers)[number]) { const i = timers.indexOf(handle); if (i !== -1) timers.splice(i, 1); },
     accessSync() {}, statSync: () => ({ isFile: () => true }), fsConstants: { X_OK: 1 },
@@ -186,9 +188,30 @@ function warpHarness(register?: (signal: AbortSignal) => Promise<any>) {
     spawn() { spawned++; return proc; }, socksBridge: async () => 'http://fake-bridge', socksConnect() {},
     fetch: async () => probeOk ? new Response('ip=8.8.8.8\nwarp=on\n') : new Response('', { status: 502 }),
     delay: async (_: number, __: any, opts: any) => { opts.signal.throwIfAborted(); }, Bun: { which: () => '', sleep: async () => {} },
-  }, ['__tunnels', '__tunnelExited', 'refreshStatus', 'warpSuccess', 'warpConnect', 'warpRotate', 'setWarpSettings', 'stopWarp', 'warpStatus', 'restartTunnel', 'status']);
-  return { warp, settings, proc, timers, counts: () => ({ killed, spawned }), probe: (ok: boolean) => { probeOk = ok; } };
+  }, ['__tunnels', '__tunnelExited', 'refreshStatus', 'warpSuccess', 'warpConnect', 'warpRotate', 'setWarpSettings', 'stopWarp', 'warpStatus', 'restartTunnel', 'warpSpent', 'warpTarget', 'status']);
+  return { warp, settings, proc, timers, notifications, counts: () => ({ killed, spawned }), probe: (ok: boolean) => { probeOk = ok; } };
 }
+
+test('all WARP exits spent for OpenCode Free rotate to fresh identities automatically, once per cooldown', async () => {
+  const h = warpHarness(); h.probe(true);
+  const tunnel = { port: 40000, index: 0, proc: h.proc, egress: { ip: '8.8.8.8', colo: 'SIN', warp: 'on' }, egressIp: '8.8.8.8', failures: 0, probeFailures: 0, cooldownUntil: 0, restarts: 0, endpoint: '162.159.198.183', split: false };
+  h.warp.__tunnels.set(40000, tunnel); h.warp.status.state = 'connected';
+  const target = h.warp.warpTarget('free', true);
+  h.warp.warpSpent(target, 0); expect(h.timers.length).toBe(0); // a passing check is not exhaustion
+  h.warp.warpSpent(target, Date.now() + 3600000);
+  expect(h.warp.warpTarget('free', true)).toBeNull();
+  expect(h.timers.map(t => t.ms)).toEqual([0]);
+  expect(h.notifications.some(n => n[0] === 'WARP exits used up')).toBe(true);
+  h.timers.shift()!.callback();
+  for (let i = 0; i < 80 && h.warp.status.busy !== false; i++) await tick();
+  for (let i = 0; i < 20; i++) await tick();
+  expect(h.counts().spawned).toBe(1); expect(h.warp.status.busy).toBe(false); expect(h.warp.__tunnels.size).toBe(1);
+  expect(h.warp.warpTarget('free', true)).not.toBeNull();
+  expect(h.notifications.some(n => n[0] === 'WARP identity rotated')).toBe(true);
+  h.warp.warpSpent(h.warp.warpTarget('free', true), Date.now() + 3600000);
+  expect(h.timers.length).toBe(0); // inside the cooldown: no second registration storm
+  await h.warp.stopWarp();
+});
 
 test('busy WARP restart retries in the same epoch and admits the missing tunnel once', async () => {
   const h = warpHarness(); h.warp.status.busy = true; h.probe(true);
