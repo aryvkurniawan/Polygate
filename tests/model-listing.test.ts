@@ -15,6 +15,10 @@ test('/v1/models entries carry OpenCode discovery limits, reasoning efforts, mod
   });
 });
 
+test('/v1/models applies the measured context even when the stored row is stale', () => {
+  expect(modelListing({ id: 'opencode/deepseek-v4.1-flash-free', providerId: 'opencode', context: 200000, output: 32000, reasoning: true, tools: true }).context_length).toBe(320000);
+});
+
 test('/v1/models entries omit unknown limits and modalities instead of claiming them', () => {
   const bare = modelListing({ id: 'x/y', providerId: 'p', context: 0, output: 0, reasoning: false, tools: false, efforts: [] });
   expect(bare).toEqual({

@@ -50,13 +50,17 @@ const ABSENT='Absent from latest provider catalog';
 // Live measurement: OpenCode Free accepts ~330k prompt tokens for this model; 320k leaves room for the reply.
 const MEASURED_CONTEXT:Record<string,number>={'opencode/deepseek-v4.1-flash-free':320_000};
 // OpenRouter-style model entry for /v1/models; OpenCode's gateway discovery reads these fields.
-export function modelListing(m:Pick<Model,'id'|'providerId'|'context'|'output'|'reasoning'|'tools'|'images'|'efforts'>){
-  const efforts=[...new Set((m.efforts||[]).filter((e):e is string=>typeof e==='string'&&!!e))];
+export function modelListing(m:Pick<Model,'id'|'providerId'|'context'|'output'|'reasoning'|'tools'|'images'|'efforts'> & { upstreamId?: string }){
+  // The stored row can predate a catalog refresh (for example WARP was disconnected at startup): prefer live catalog facts.
+  const facts=m.providerId==='opencode'?bridge.identity.getModelFacts(m.upstreamId||m.id.replace(/^opencode\//,'')):undefined;
+  const rawEfforts:unknown[]=Array.isArray(facts?.efforts)&&facts.efforts.length?facts.efforts:m.efforts||[];
+  const efforts=[...new Set(rawEfforts.filter((e): e is string=>typeof e==='string'&&!!e))];
   const input=m.images===true?['text','image']:m.images===false?['text']:undefined;
   const reasons=!!(m.reasoning||efforts.length);
+  const context=MEASURED_CONTEXT[m.id]||m.context;
   return {
     id:m.id,object:'model',owned_by:m.providerId,
-    ...(m.context>0?{context_length:m.context}:{}),
+    ...(context>0?{context_length:context}:{}),
     ...(m.output>0?{max_output_tokens:m.output,top_provider:{max_completion_tokens:m.output}}:{}),
     ...(input?{architecture:{input_modalities:input,output_modalities:['text']}}:{}),
     supported_parameters:[...(m.tools?['tools']:[]),...(reasons?['reasoning','reasoning_effort']:[])],
