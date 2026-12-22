@@ -19,6 +19,21 @@ test('/v1/models applies the measured context even when the stored row is stale'
   expect(modelListing({ id: 'opencode/deepseek-v4.1-flash-free', providerId: 'opencode', context: 200000, output: 32000, reasoning: true, tools: true }).context_length).toBe(320000);
 });
 
+test('/v1/models fills FlyRouter DeepSeek Free limits, reasoning and vision when its catalog omits them', () => {
+  const listing = modelListing({
+    id: 'flyrouter/deepseek-v4.1-flash-1214-free', providerId: 'flyrouter',
+    context: 0, output: 0, reasoning: false, tools: true,
+  });
+  expect(listing).toMatchObject({
+    context_length: 1000000,
+    max_output_tokens: 384000,
+    top_provider: { max_completion_tokens: 384000 },
+    architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+    supported_parameters: ['tools', 'reasoning', 'reasoning_effort'],
+    reasoning: { supported_efforts: ['low', 'high', 'max'] },
+  });
+});
+
 test('/v1/models entries omit unknown limits and modalities instead of claiming them', () => {
   const bare = modelListing({ id: 'x/y', providerId: 'p', context: 0, output: 0, reasoning: false, tools: false, efforts: [] });
   expect(bare).toEqual({

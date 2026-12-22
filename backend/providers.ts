@@ -49,21 +49,29 @@ export function rankedModels(){const penalty=usagePenalties();return [...models.
 const ABSENT='Absent from latest provider catalog';
 // Live measurement: OpenCode Free accepts ~330k prompt tokens for this model; 320k leaves room for the reply.
 const MEASURED_CONTEXT:Record<string,number>={'opencode/deepseek-v4.1-flash-free':320_000};
+// Catalog facts for providers whose /models omits capabilities. FlyRouter only lists IDs; values live-checked 2026-12-22.
+const MODEL_FACTS:Record<string,{context?:number;output?:number;reasoning?:boolean;tools?:boolean;images?:boolean;efforts?:string[]}>={
+  'flyrouter/deepseek-v4.1-flash-1214-free':{context:1_000_000,output:384_000,reasoning:true,tools:true,images:true,efforts:['low','high','max']},
+};
 // OpenRouter-style model entry for /v1/models; OpenCode's gateway discovery reads these fields.
 export function modelListing(m:Pick<Model,'id'|'providerId'|'context'|'output'|'reasoning'|'tools'|'images'|'efforts'> & { upstreamId?: string }){
   // The stored row can predate a catalog refresh (for example WARP was disconnected at startup): prefer live catalog facts.
   const facts=m.providerId==='opencode'?bridge.identity.getModelFacts(m.upstreamId||m.id.replace(/^opencode\//,'')):undefined;
-  const rawEfforts:unknown[]=Array.isArray(facts?.efforts)&&facts.efforts.length?facts.efforts:m.efforts||[];
+  const known=MODEL_FACTS[m.id];
+  const rawEfforts:unknown[]=Array.isArray(facts?.efforts)&&facts.efforts.length?facts.efforts:Array.isArray(known?.efforts)&&known.efforts.length?known.efforts:m.efforts||[];
   const efforts=[...new Set(rawEfforts.filter((e): e is string=>typeof e==='string'&&!!e))];
-  const input=m.images===true?['text','image']:m.images===false?['text']:undefined;
-  const reasons=!!(m.reasoning||efforts.length);
-  const context=MEASURED_CONTEXT[m.id]||m.context;
+  const images=known?.images??m.images;
+  const input=images===true?['text','image']:images===false?['text']:undefined;
+  const reasons=!!(m.reasoning||known?.reasoning||efforts.length);
+  const tools=known?.tools??m.tools;
+  const context=MEASURED_CONTEXT[m.id]||known?.context||m.context;
+  const output=known?.output||m.output;
   return {
     id:m.id,object:'model',owned_by:m.providerId,
     ...(context>0?{context_length:context}:{}),
-    ...(m.output>0?{max_output_tokens:m.output,top_provider:{max_completion_tokens:m.output}}:{}),
+    ...(output>0?{max_output_tokens:output,top_provider:{max_completion_tokens:output}}:{}),
     ...(input?{architecture:{input_modalities:input,output_modalities:['text']}}:{}),
-    supported_parameters:[...(m.tools?['tools']:[]),...(reasons?['reasoning','reasoning_effort']:[])],
+    supported_parameters:[...(tools?['tools']:[]),...(reasons?['reasoning','reasoning_effort']:[])],
     ...(efforts.length?{reasoning:{supported_efforts:efforts}}:{}),
     // Polygate doesn't charge; cache tokens are zero-cost too, which OpenCode uses for its cost display.
     pricing:{prompt:'0',completion:'0',input_cache_read:'0',input_cache_write:'0'},
@@ -114,12 +122,12 @@ export async function discover(providerId?: string){
         // A malformed response must not partially replace a previously usable free catalog.
         if(freeCatalog&&found.some(x=>typeof(x?.id??x)!=='string'||!(x?.id??x).trim()))throw new Error('Provider catalog contains an invalid model ID');
         const seen=new Set<string>();
-        for(const x of found){const upstreamId=x.id||x;if(typeof upstreamId!=='string')continue;const id=p.id+'/'+upstreamId;seen.add(id);const prior=models.get(id);const facts=p.kind==='free'?bridge.identity.getModelFacts(upstreamId):null;
+        for(const x of found){const upstreamId=x.id||x;if(typeof upstreamId!=='string')continue;const id=p.id+'/'+upstreamId;seen.add(id);const prior=models.get(id);const facts=p.kind==='free'?bridge.identity.getModelFacts(upstreamId):null;const known=MODEL_FACTS[id];
           // Whether it takes images is known only when the catalog lists its input kinds; otherwise it stays unknown (and never excludes the model).
-          const inputs=x.modalities?.input??x.architecture?.input_modalities??x.input_modalities;const images=Array.isArray(inputs)?inputs.some((v:unknown)=>/^image(\/|$)/i.test(String(v))):facts?.images;
-          // Reasoning effort levels: OpenCode Free's catalog facts, else the provider's own catalog row.
-          const rawEfforts:unknown[]=Array.isArray(facts?.efforts)?facts.efforts:Array.isArray(x.efforts)?x.efforts:[];const efforts=[...new Set<string>((rawEfforts as unknown[]).filter((v):v is string=>typeof v==='string'&&!!v.trim()).map((v:string)=>v.trim()))];
-          const info={name:x.name||facts?.name||upstreamId,context:MEASURED_CONTEXT[id]||x.context_length||facts?.context||0,output:facts?.maxOutput||x.maxOutput||0,reasoning:!!(facts?.reasoning||x.reasoning),tools:x.tool_call!==false,...(images!==undefined?{images}:{}),efforts:efforts.length?efforts:undefined};
+          const inputs=x.modalities?.input??x.architecture?.input_modalities??x.input_modalities;const images=Array.isArray(inputs)?inputs.some((v:unknown)=>/^image(\/|$)/i.test(String(v))):facts?.images??known?.images;
+          // Reasoning effort levels: OpenCode Free's catalog facts, else the provider's own catalog row, else known facts.
+          const rawEfforts:unknown[]=Array.isArray(facts?.efforts)?facts.efforts:Array.isArray(x.efforts)?x.efforts:known?.efforts||[];const efforts=[...new Set<string>((rawEfforts as unknown[]).filter((v):v is string=>typeof v==='string'&&!!v.trim()).map((v:string)=>v.trim()))];
+          const info={name:x.name||facts?.name||upstreamId,context:MEASURED_CONTEXT[id]||known?.context||x.context_length||facts?.context||0,output:facts?.maxOutput||known?.output||x.maxOutput||0,reasoning:!!(facts?.reasoning||known?.reasoning||x.reasoning),tools:known?.tools??(x.tool_call!==false),...(images!==undefined?{images}:{}),efforts:efforts.length?efforts:undefined};
           if(!prior){saveModel({id,upstreamId,providerId:p.id,...info,state:'unchecked',latency:0,score:codingScore(id),priority:p.kind==='kilo'?150:100,failCount:0,cooldownUntil:0,checkedAt:0,error:''});continue;}
           // Catalog facts refresh each pass; priority, score and measured health stay. A model that returns to the catalog is retried.
           const returned=prior.state==='unavailable'&&prior.error===ABSENT;
